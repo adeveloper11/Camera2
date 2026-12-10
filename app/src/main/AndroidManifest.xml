@@ -13,7 +13,7 @@
         android:name=".CameraApplication"
         android:allowBackup="false"
         android:label="GT7 Pro AI Camera"
-        android:theme="@android:style/Theme.Material.NoTitleBar.Fullscreen">
+        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
         <activity
             android:name=".MainActivity"
             android:exported="true"

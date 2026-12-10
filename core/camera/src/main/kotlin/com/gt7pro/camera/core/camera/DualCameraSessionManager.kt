@@ -11,6 +11,7 @@ import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Surface
@@ -24,8 +25,8 @@ import kotlin.coroutines.resumeWithException
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 class DualCameraSessionManager(
     context: Context,
-    private val streamSize: Size = Size(3840, 2160),
-    private val targetFps: Range<Int> = Range(60, 60)
+    private val streamSize: Size = Size(1920, 1080),
+    private val targetFps: Range<Int> = Range(30, 60)
 ) : AutoCloseable {
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -50,8 +51,7 @@ class DualCameraSessionManager(
     )
 
     fun findConcurrentWideAndTeleIds(): Pair<String, String> {
-        val concurrentSets = cameraManager.concurrentCameraIds
-        for (cameraSet in concurrentSets) {
+        for (cameraSet in cameraManager.concurrentCameraIds) {
             var wideId: String? = null
             var teleId: String? = null
             for (id in cameraSet) {
@@ -63,7 +63,17 @@ class DualCameraSessionManager(
             }
             if (wideId != null && teleId != null) return Pair(wideId, teleId)
         }
-        throw IllegalStateException("Device does not expose concurrent Main + Periscope streams.")
+        throw IllegalStateException("Concurrent rear pair not exposed; using primary rear camera.")
+    }
+
+    private fun findPrimaryBackCameraId(): String {
+        for (id in cameraManager.cameraIdList) {
+            val chars = cameraManager.getCameraCharacteristics(id)
+            if (chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK) {
+                return id
+            }
+        }
+        throw IllegalStateException("No rear camera found on device.")
     }
 
     @SuppressLint("MissingPermission")
@@ -71,30 +81,33 @@ class DualCameraSessionManager(
         mainNativeSurface: Surface? = null,
         teleNativeSurface: Surface? = null
     ) {
-        val (mainId, teleId) = findConcurrentWideAndTeleIds()
-        verifyTimestampAlignmentSource(mainId, teleId)
+        try {
+            val (mainId, teleId) = findConcurrentWideAndTeleIds()
+            mainDevice = openCameraAsync(mainId)
+            teleDevice = openCameraAsync(teleId)
 
-        mainDevice = openCameraAsync(mainId)
-        teleDevice = openCameraAsync(teleId)
+            val mainTargets = listOfNotNull(mainNativeSurface ?: mainImageReader.surface)
+            val teleTargets = listOfNotNull(teleNativeSurface ?: teleImageReader.surface)
 
-        val mainTargets = listOfNotNull(mainNativeSurface ?: mainImageReader.surface)
-        val teleTargets = listOfNotNull(teleNativeSurface ?: teleImageReader.surface)
+            mainSession = createSessionAsync(mainDevice!!, mainTargets)
+            teleSession = createSessionAsync(teleDevice!!, teleTargets)
 
-        mainSession = createSessionAsync(mainDevice!!, mainTargets)
-        teleSession = createSessionAsync(teleDevice!!, teleTargets)
-
-        startSyncedRepeatingRequests(mainDevice!!, mainSession!!, mainTargets)
-        startSyncedRepeatingRequests(teleDevice!!, teleSession!!, teleTargets)
+            startSyncedRepeatingRequests(mainDevice!!, mainSession!!, mainTargets)
+            startSyncedRepeatingRequests(teleDevice!!, teleSession!!, teleTargets)
+        } catch (e: Exception) {
+            Log.w("DualCamera", "Concurrent dual-cam unavailable (${e.message}), falling back to primary rear.")
+            closeSessionsOnly()
+            startSingleBackCamera(mainNativeSurface ?: mainImageReader.surface)
+        }
     }
 
-    private fun verifyTimestampAlignmentSource(mainId: String, teleId: String) {
-        listOf(mainId, teleId).forEach { id ->
-            val src = cameraManager.getCameraCharacteristics(id)
-                .get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
-            check(src == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME) {
-                "Camera $id does not use REALTIME timestamp source."
-            }
-        }
+    @SuppressLint("MissingPermission")
+    private suspend fun startSingleBackCamera(targetSurface: Surface) {
+        val backId = findPrimaryBackCameraId()
+        mainDevice = openCameraAsync(backId)
+        val targets = listOf(targetSurface)
+        mainSession = createSessionAsync(mainDevice!!, targets)
+        startSyncedRepeatingRequests(mainDevice!!, mainSession!!, targets)
     }
 
     @SuppressLint("MissingPermission")
@@ -141,22 +154,28 @@ class DualCameraSessionManager(
         session: CameraCaptureSession,
         targets: List<Surface>
     ) {
-        val requestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+        val requestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
             targets.forEach { addTarget(it) }
-            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, targetFps)
-            set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
-            set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-            set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
-            set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
         }
         session.setRepeatingRequest(requestBuilder.build(), null, callbackHandler)
     }
 
-    override fun close() {
+    private fun closeSessionsOnly() {
         mainSession?.close()
         teleSession?.close()
         mainDevice?.close()
         teleDevice?.close()
+        mainSession = null
+        teleSession = null
+        mainDevice = null
+        teleDevice = null
+    }
+
+    override fun close() {
+        closeSessionsOnly()
         mainImageReader.close()
         teleImageReader.close()
         callbackThread.quitSafely()

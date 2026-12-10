@@ -5,6 +5,7 @@
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
 
+#ifdef HAVE_SNPE
 #include <SNPE/SNPE.hpp>
 #include <SNPE/SNPEBuilder.hpp>
 #include <SNPE/SNPEFactory.hpp>
@@ -12,6 +13,7 @@
 #include <DlSystem/RuntimeList.hpp>
 #include <DlSystem/UserBufferMap.hpp>
 #include <DlSystem/IUserBufferFactory.hpp>
+#endif
 
 #include <array>
 #include <atomic>
@@ -114,10 +116,13 @@ private:
     AImageReader* imageReader_ = nullptr;
     ANativeWindow* outputWindow_ = nullptr;
 
+#ifdef HAVE_SNPE
     std::unique_ptr<zdl::SNPE::SNPE> snpe_;
     zdl::DlSystem::UserBufferMap inputMap_;
     zdl::DlSystem::UserBufferMap outputMap_;
     std::vector<std::unique_ptr<zdl::DlSystem::IUserBuffer>> userBuffers_;
+#endif
+
     std::vector<uint8_t> inputStaging_;
     std::vector<uint8_t> outputStaging_;
 

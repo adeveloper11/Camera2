@@ -1,0 +1,20 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0, rgba8) uniform readonly image2D mainFrame;
+layout(binding = 1, rgba8) uniform readonly image2D teleFrame;
+layout(binding = 2, rgba8) uniform writeonly image2D fusedFrame;
+
+layout(push_constant) uniform AlignParams {
+    mat3 homography;
+    float blendAlpha;
+} params;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(fusedFrame);
+    if (coord.x >= size.x || coord.y >= size.y) return;
+
+    vec4 baseColor = imageLoad(mainFrame, coord);
+    vec4 teleColor = imageLoad(teleFrame, coord);
+    imageStore(fusedFrame, coord, mix(baseColor, teleColor, params.blendAlpha));
+}

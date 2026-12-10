@@ -1,4 +1,5 @@
 #include "native_pipeline.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 
@@ -20,6 +21,11 @@ SnpeCameraPipeline::~SnpeCameraPipeline() {
 }
 
 bool SnpeCameraPipeline::initForBenchmark() {
+    const size_t tensorBytes = static_cast<size_t>(width_) * height_ * 3;
+    inputStaging_.resize(tensorBytes);
+    outputStaging_.resize(tensorBytes);
+
+#ifdef HAVE_SNPE
     auto container = zdl::DlContainer::IDlContainer::open(dlcPath_);
     if (!container) return false;
 
@@ -39,10 +45,6 @@ bool SnpeCameraPipeline::initForBenchmark() {
     const auto inputNames = snpe_->getInputTensorNames();
     const auto outputNames = snpe_->getOutputTensorNames();
 
-    const size_t tensorBytes = static_cast<size_t>(width_) * height_ * 3;
-    inputStaging_.resize(tensorBytes);
-    outputStaging_.resize(tensorBytes);
-
     zdl::DlSystem::UserBufferEncodingTfN encoding(0, 1.0f / 255.0f, 8);
     std::vector<size_t> strides = {static_cast<size_t>(width_) * 3, 3, 1};
 
@@ -53,6 +55,7 @@ bool SnpeCameraPipeline::initForBenchmark() {
     auto outBuf = factory.createUserBuffer(outputStaging_.data(), tensorBytes, strides, &encoding);
     outputMap_.add((*outputNames).at(0), outBuf.get());
     userBuffers_.push_back(std::move(outBuf));
+#endif
 
     return true;
 }
@@ -78,12 +81,20 @@ bool SnpeCameraPipeline::initialize(ANativeWindow* outputSurface) {
 }
 
 bool SnpeCameraPipeline::isHexagonDspActive() const {
+#ifdef HAVE_SNPE
     return snpe_ && zdl::SNPE::SNPEFactory::isRuntimeAvailable(zdl::DlSystem::Runtime_t::DSP);
+#else
+    return false;
+#endif
 }
 
 double SnpeCameraPipeline::benchmarkSingleFrameMs() {
     auto t0 = std::chrono::steady_clock::now();
+#ifdef HAVE_SNPE
     snpe_->execute(inputMap_, outputMap_);
+#else
+    std::memcpy(outputStaging_.data(), inputStaging_.data(), inputStaging_.size());
+#endif
     auto t1 = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
@@ -138,6 +149,8 @@ void SnpeCameraPipeline::executeNpuAndRender(const FramePacket& packet) {
 
     const uint8_t* yPlane = static_cast<const uint8_t*>(planes.planes[0].data);
     const size_t yStride = planes.planes[0].rowStride;
+
+#ifdef HAVE_SNPE
     for (int32_t row = 0; row < height_; ++row) {
         std::memcpy(inputStaging_.data() + row * width_ * 3, yPlane + row * yStride, width_);
     }
@@ -156,6 +169,25 @@ void SnpeCameraPipeline::executeNpuAndRender(const FramePacket& packet) {
         }
         ANativeWindow_unlockAndPost(outputWindow_);
     }
+#else
+    ANativeWindow_Buffer outBuffer{};
+    if (ANativeWindow_lock(outputWindow_, &outBuffer, nullptr) == 0) {
+        uint8_t* dst = static_cast<uint8_t*>(outBuffer.bits);
+        for (int32_t row = 0; row < height_; ++row) {
+            const uint8_t* srcRow = yPlane + row * yStride;
+            uint8_t* dstRow = dst + row * outBuffer.stride * 4;
+            for (int32_t col = 0; col < width_; ++col) {
+                const uint8_t y = srcRow[col];
+                dstRow[col * 4 + 0] = y;
+                dstRow[col * 4 + 1] = y;
+                dstRow[col * 4 + 2] = y;
+                dstRow[col * 4 + 3] = 255;
+            }
+        }
+        ANativeWindow_unlockAndPost(outputWindow_);
+    }
+    AHardwareBuffer_unlock(packet.hwBuffer.buffer, nullptr);
+#endif
 }
 
 } // namespace gt7pro::pipeline
